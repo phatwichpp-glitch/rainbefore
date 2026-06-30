@@ -1,5 +1,5 @@
 """
-Antecedent Rainfall Calculator v2.8
+Antecedent Rainfall Calculator v2.9
 =====================================
 Template-Join Mode
 
@@ -14,6 +14,17 @@ Flow:
      → compute antecedent rain ทุกวัน
      → join กลับเข้า template rows ของสถานีนั้น ด้วย Planting_date
   4. รวมทุก group → export
+
+Changelog v2.9:
+  [NEW] แท็บ "รวมไฟล์" (Merge Columns) — เอาคอลัมน์ที่ไฟล์หนึ่งมีแต่อีกไฟล์ไม่มี
+      ไปต่อเข้ากับ "ไฟล์โครงผลลัพธ์หลัก" ด้วยการ join แถวตามคีย์ที่เลือก (เลือกอัตโนมัติ
+      จากคอลัมน์ร่วม แก้เองได้) เช่น เอาคอลัมน์จาก Sugar_data_Try2.xlsx ไปใส่ใน
+      sugar_RainBefore.xlsx — โครงคอลัมน์ของไฟล์หลักอยู่ครบ
+      • คอลัมน์ร่วมที่ชื่อมีคำว่า "date" จะเลือกฝั่งที่ parse เป็น datetime ได้ครบกว่า
+        อัตโนมัติ (กัน string รูปแบบ "D/M/YY" ถูกอ่านสลับวัน/เดือนถ้าไม่ใส่ dayfirst=True)
+      • เลือกได้ว่าจะ Inner Join (เก็บเฉพาะแถวที่ตรงกัน) หรือ Left Join (เก็บทุกแถวของ
+        ไฟล์หลัก เติม NaN ถ้าไม่เจอคู่)
+      • เตือนอัตโนมัติถ้าคีย์ join ไม่ unique ในไฟล์ใดไฟล์หนึ่ง หรือมีแถวซ้ำเกิดขึ้นหลัง join
 
 Changelog v2.8:
   [NEW] Auto-update ผ่าน GitHub Releases — เช็คเวอร์ชันใหม่อัตโนมัติทุกครั้งที่เปิดโปรแกรม
@@ -108,7 +119,7 @@ MONTH_NAMES = ["Jan","Feb","Mar","Apr","May","Jun",
                "Jul","Aug","Sep","Oct","Nov","Dec"]
 CONFIG_FILE = Path.home() / ".antecedent_rain_config.json"
 TRACE_VALUE = 0.0
-APP_VERSION = "2.8"
+APP_VERSION = "2.9"
 WINDOWS = (3, 5, 7)          # หน้าต่างฝนสะสม (วัน)
 CSV_ENCODINGS = ("utf-8-sig", "utf-8", "cp874", "tis-620")
 MATCH_CHECK_SECONDS_PER_ROW = 1   # เวลาทำมือโดยประมาณสำหรับ "ตรวจว่าแถวตรงกับไฟล์เดิมหรือไม่" ต่อแถว (เร็วกว่าคำนวณใหม่)
@@ -205,6 +216,23 @@ def fmt_duration(seconds: int) -> str:
 def fmt_date(ts) -> str:
     """แปลง Timestamp → 'd/m/yyyy' string แบบ cross-platform (ไม่ใช้ %-d)"""
     return f"{ts.day}/{ts.month}/{ts.year}"
+
+
+def _looks_like_calendar_date(df: pd.DataFrame, col: str) -> bool:
+    """คอลัมน์ 'วันที่จริง' (เช่น Planting_date) ไม่ใช่ Julian/numeric day
+    (เช่น Planting_Julian_date ซึ่งชื่อมีคำว่า date เหมือนกันแต่ dtype เป็นตัวเลข)"""
+    if "date" not in col.lower():
+        return False
+    return not pd.api.types.is_numeric_dtype(df[col])
+
+
+def _coerce_datetime_dayfirst(series: pd.Series) -> pd.Series:
+    """แปลงคอลัมน์ที่อาจเป็น datetime จริงปนกับ string 'D/M/YY' (เช่น export จาก Excel
+    บางก้อน) ให้เป็น datetime ทั้งหมด — บังคับ dayfirst=True เสมอกัน 1/3/83 ถูกอ่าน
+    เป็น 3 ม.ค. แทนที่จะเป็น 1 มี.ค. ค่าที่เป็น datetime อยู่แล้วจะผ่านเฉย ๆ ไม่กระทบ"""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return series
+    return pd.to_datetime(series, dayfirst=True, errors="coerce")
 
 
 def read_csv_robust(fpath: str, **kwargs) -> pd.DataFrame:
@@ -459,6 +487,15 @@ class AntecedentRainApp:
         self._reuse_df:     pd.DataFrame = pd.DataFrame()
         # ────────────────────────────────────────────────────────────────────
 
+        # ── [NEW v2.9] รวมไฟล์ (Merge Columns) ────────────────────────────────
+        self.merge_base_file:  str = ""
+        self._merge_base_df:   pd.DataFrame = pd.DataFrame()
+        self.merge_extra_file: str = ""
+        self._merge_extra_df:  pd.DataFrame = pd.DataFrame()
+        self.merge_key_vars:   dict = {}     # col_name -> tk.BooleanVar
+        self.merge_inner_only  = tk.BooleanVar(value=True)
+        # ────────────────────────────────────────────────────────────────────
+
         # ── [NEW v2.6] Template Year Expander ──────────────────────────────
         self.tmpl_sample_file:      str  = ""
         self._tmpl_sample_df:       pd.DataFrame = pd.DataFrame()
@@ -500,6 +537,7 @@ class AntecedentRainApp:
         self.log("✅  v2.6: เพิ่มแท็บ 'ขยายปี Template' (Template Year Expander)")
         self.log("✅  v2.7: เพิ่มช่อง 'ชื่อพืช' ใส่ในชื่อไฟล์ผลลัพธ์ได้")
         self.log("✅  v2.8: เพิ่ม Auto-update + ไฟล์ผลลัพธ์เดิม (Reuse) + แก้บั๊กหลายจุด")
+        self.log("✅  v2.9: เพิ่มแท็บ 'รวมไฟล์' (Merge Columns)")
 
         # ── [NEW] เช็คอัปเดตอัตโนมัติตอนเปิดโปรแกรม (เฉพาะตอนรันเป็น .exe บน Windows) ─
         if getattr(sys, "frozen", False) and sys.platform == "win32":
@@ -631,15 +669,18 @@ class AntecedentRainApp:
 
         tab_main  = ttk.Frame(self.nb, padding=10)
         tab_yexp  = ttk.Frame(self.nb, padding=10)
+        tab_merge = ttk.Frame(self.nb, padding=10)
         tab_stats = ttk.Frame(self.nb, padding=10)
         tab_help  = ttk.Frame(self.nb, padding=10)
         self.nb.add(tab_main,  text="  ⚙️  Main  ")
         self.nb.add(tab_yexp,  text="  🆕  ขยายปี Template  ")
+        self.nb.add(tab_merge, text="  🔗  รวมไฟล์  ")
         self.nb.add(tab_stats, text="  📊  Data Quality  ")
         self.nb.add(tab_help,  text="  ❓  Help  ")
 
         self._build_main_tab(tab_main)
         self._build_yearexpand_tab(tab_yexp)
+        self._build_merge_tab(tab_merge)
         self._build_stats_tab(tab_stats)
         self._build_help_tab(tab_help)
 
@@ -1162,6 +1203,291 @@ class AntecedentRainApp:
         finally:
             self._busy = False   # [NEW]
             self.root.after(0, lambda: self.btn_year_expand.config(state=NORMAL))
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # [NEW v2.9] รวมไฟล์ (Merge Columns) — เอาคอลัมน์เสริมจากไฟล์หนึ่งไปต่อใน
+    # ไฟล์โครงผลลัพธ์หลัก (เช่น เอา Sugar_data_Try2.xlsx ไปใส่ใน sugar_RainBefore.xlsx)
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _build_merge_tab(self, parent):
+        left = ttk.Frame(parent, width=440)
+        left.pack(side=LEFT, fill=Y, padx=(0, 14))
+        left.pack_propagate(False)
+        right = ttk.Frame(parent)
+        right.pack(side=RIGHT, fill=BOTH, expand=YES)
+
+        intro = ttk.Label(
+            left,
+            text="📌  เอาคอลัมน์ที่ไฟล์หนึ่งมีแต่อีกไฟล์ไม่มี ไปต่อเข้ากับ\n"
+                 "     'ไฟล์โครงผลลัพธ์หลัก' โดย join แถวด้วยคีย์ที่เลือก\n"
+                 "     (เช่น เอาคอลัมน์จาก Sugar_data_Try2.xlsx ไปใส่ใน\n"
+                 "     sugar_RainBefore.xlsx — โครงคอลัมน์ของไฟล์หลักจะอยู่ครบ)",
+            font=("Tahoma", 9), bootstyle="secondary", wraplength=420, justify=LEFT)
+        intro.pack(anchor=W, pady=(0, 10))
+
+        # 1. เลือกไฟล์
+        fc = ttk.Labelframe(left, text=" 📂  1. เลือกไฟล์ ", padding=12)
+        fc.pack(fill=X, pady=(0, 8))
+        ttk.Button(fc, text="เลือกไฟล์โครงผลลัพธ์หลัก  [*.xlsx]",
+                   command=self.browse_merge_base, bootstyle="warning-outline").pack(fill=X, pady=(0, 3))
+        self.lbl_merge_base = ttk.Label(fc, text="ยังไม่ได้เลือกไฟล์",
+                                        bootstyle="secondary", wraplength=390)
+        self.lbl_merge_base.pack(anchor=W, pady=(0, 8))
+
+        ttk.Button(fc, text="เลือกไฟล์ข้อมูลเสริม  [*.xlsx]",
+                   command=self.browse_merge_extra, bootstyle="primary-outline").pack(fill=X, pady=(0, 3))
+        self.lbl_merge_extra = ttk.Label(fc, text="ยังไม่ได้เลือกไฟล์",
+                                         bootstyle="secondary", wraplength=390)
+        self.lbl_merge_extra.pack(anchor=W)
+
+        # 2. คีย์ join
+        kc = ttk.Labelframe(left, text=" 🔑  2. คีย์สำหรับ Join ", padding=12)
+        kc.pack(fill=X, pady=(0, 8))
+        ttk.Label(kc, text="เลือกคอลัมน์ที่ใช้จับคู่แถว (ค่าต้องตรงกันเป๊ะทั้งสองไฟล์)\n"
+                            "ระบบเลือกให้อัตโนมัติเมื่อโหลดไฟล์ครบ 2 ไฟล์ — แก้ไขเองได้",
+                  font=("Tahoma", 8), bootstyle="secondary", wraplength=390,
+                  justify=LEFT).pack(anchor=W, pady=(0, 6))
+        self.merge_key_frame = ttk.Frame(kc)
+        self.merge_key_frame.pack(fill=X)
+        ttk.Label(self.merge_key_frame, text="— เลือกไฟล์ทั้งสองก่อน —",
+                  bootstyle="secondary").pack(anchor=W)
+
+        # 3. ตัวเลือก
+        oc = ttk.Labelframe(left, text=" ⚙️  3. ตัวเลือก ", padding=12)
+        oc.pack(fill=X, pady=(0, 8))
+        ttk.Checkbutton(oc, text="เก็บเฉพาะแถวที่จับคู่ได้ทั้งสองไฟล์ (Inner Join)",
+                        variable=self.merge_inner_only,
+                        bootstyle="round-toggle").pack(anchor=W, pady=2)
+        ttk.Label(oc, text="ปิด = Left Join (เก็บทุกแถวของไฟล์หลัก เติม NaN ถ้าไม่เจอคู่)",
+                  font=("Tahoma", 8), bootstyle="secondary", wraplength=390).pack(anchor=W)
+
+        # 4. Actions
+        ac = ttk.Frame(left); ac.pack(fill=X, pady=6)
+        self.btn_merge_run = ttk.Button(ac, text="🚀  รวมไฟล์", command=self.run_merge_files,
+                                        bootstyle="success", padding=12)
+        self.btn_merge_run.pack(fill=X)
+        ttk.Label(
+            ac, text="ผลลัพธ์จะบันทึกลงโฟลเดอร์ผลลัพธ์เดียวกับแท็บ Main\n"
+                     "(เลือกโฟลเดอร์ผลลัพธ์ในแท็บ Main ก่อน ถ้ายังไม่ได้เลือก)",
+            font=("Tahoma", 8), bootstyle="secondary", wraplength=420,
+            justify=LEFT).pack(anchor=W, pady=(6, 0))
+
+        # Right: log
+        lh = ttk.Frame(right); lh.pack(fill=X, pady=(0, 2))
+        ttk.Label(lh, text="🔎  ANALYSIS / RESULT", font=("Consolas", 11, "bold")).pack(side=LEFT)
+        ttk.Button(lh, text="🗑  ล้าง", bootstyle="secondary-outline",
+                   command=self._clear_merge_log, padding=2).pack(side=RIGHT)
+
+        self.merge_text = scrolledtext.ScrolledText(
+            right, bg="#1a1a2e", fg="#00e5ff", font=("Consolas", 10),
+            borderwidth=0, state=DISABLED, insertbackground="#00e5ff")
+        self.merge_text.pack(fill=BOTH, expand=YES)
+        self.merge_text.tag_config("warn",    foreground="#ffcc00")
+        self.merge_text.tag_config("error",   foreground="#ff4444")
+        self.merge_text.tag_config("success", foreground="#00ff99")
+        self.merge_text.tag_config("info",    foreground="#00e5ff")
+
+        self._log_merge("🆕  แท็บรวมไฟล์พร้อมใช้งาน")
+        self._log_merge("   เลือกไฟล์โครงผลลัพธ์หลักและไฟล์ข้อมูลเสริม จากนั้นกดรวมไฟล์")
+
+    def _log_merge(self, message: str, level: str = "info"):
+        tag = level
+        if level == "info":
+            if "⚠️" in message or "WARNING" in message.upper(): tag = "warn"
+            elif "❌" in message or "ERROR" in message.upper():  tag = "error"
+            elif "✅" in message or "✨" in message:              tag = "success"
+
+        def _upd():
+            self.merge_text.config(state=tk.NORMAL)
+            self.merge_text.insert(
+                tk.END, f"[{datetime.now().strftime('%H:%M:%S')}]  {message}\n", tag)
+            self.merge_text.see(tk.END)
+            self.merge_text.config(state=tk.DISABLED)
+        self.root.after(0, _upd)
+
+    def _clear_merge_log(self):
+        self.merge_text.config(state=tk.NORMAL)
+        self.merge_text.delete(1.0, tk.END)
+        self.merge_text.config(state=tk.DISABLED)
+
+    # ── Browsing / loading ───────────────────────────────────────────────────
+
+    def browse_merge_base(self):
+        file = filedialog.askopenfilename(filetypes=[("Excel Files", "*.xlsx *.xls")])
+        if not file:
+            return
+        self.merge_base_file = file
+        self.lbl_merge_base.config(text=f"โครงหลัก: {os.path.basename(file)}", bootstyle="warning")
+        self._load_merge_file(file, is_base=True)
+
+    def browse_merge_extra(self):
+        file = filedialog.askopenfilename(filetypes=[("Excel Files", "*.xlsx *.xls")])
+        if not file:
+            return
+        self.merge_extra_file = file
+        self.lbl_merge_extra.config(text=f"เสริม: {os.path.basename(file)}", bootstyle="primary")
+        self._load_merge_file(file, is_base=False)
+
+    def _load_merge_file(self, file: str, is_base: bool):
+        self._log_merge(f"📂  กำลังโหลด {os.path.basename(file)} ...")
+        try:
+            df = pd.read_excel(file)
+            if df.empty:
+                raise ValueError("ไฟล์นี้ไม่มีข้อมูลเลย")
+        except Exception as e:
+            if is_base:
+                self._merge_base_df = pd.DataFrame()
+            else:
+                self._merge_extra_df = pd.DataFrame()
+            self._log_merge(f"❌  โหลดล้มเหลว: {e}", "error")
+            messagebox.showerror("โหลดไฟล์ล้มเหลว", str(e))
+            return
+
+        if is_base:
+            self._merge_base_df = df
+        else:
+            self._merge_extra_df = df
+        self._log_merge(f"✅  โหลดสำเร็จ: {len(df):,} แถว  |  {len(df.columns)} คอลัมน์", "success")
+
+        if not self._merge_base_df.empty and not self._merge_extra_df.empty:
+            self._analyze_merge_files()
+
+    def _analyze_merge_files(self):
+        """เปรียบเทียบโครงสร้าง 2 ไฟล์ + สร้าง checkbox คีย์ join ให้อัตโนมัติ"""
+        df_base  = self._merge_base_df
+        df_extra = self._merge_extra_df
+
+        shared     = [c for c in df_base.columns if c in df_extra.columns]
+        base_only  = [c for c in df_base.columns if c not in df_extra.columns]
+        extra_only = [c for c in df_extra.columns if c not in df_base.columns]
+
+        self._log_merge(f"📋  คอลัมน์ร่วม ({len(shared)}): {', '.join(shared) or '(ไม่มี)'}")
+        self._log_merge(f"📋  เฉพาะไฟล์หลัก ({len(base_only)}): {', '.join(base_only) or '(ไม่มี)'}")
+        self._log_merge(f"📋  คอลัมน์ที่จะถูกเพิ่มจากไฟล์เสริม ({len(extra_only)}): "
+                        f"{', '.join(extra_only) or '(ไม่มี)'}")
+
+        for w in self.merge_key_frame.winfo_children():
+            w.destroy()
+        self.merge_key_vars = {}
+
+        if not shared:
+            ttk.Label(self.merge_key_frame, text="⚠️  ไม่มีคอลัมน์ร่วมกันเลย — join ไม่ได้",
+                      bootstyle="danger").pack(anchor=W)
+            self._log_merge("❌  ไม่มีคอลัมน์ร่วมกันเลยระหว่างสองไฟล์ — เลือกไฟล์อื่น", "error")
+            return
+
+        for col in shared:
+            is_date_like = _looks_like_calendar_date(df_base, col) or _looks_like_calendar_date(df_extra, col)
+            var = tk.BooleanVar(value=not is_date_like)
+            self.merge_key_vars[col] = var
+            suffix = "  (คอลัมน์วันที่ — มักไม่ใช้เป็นคีย์)" if is_date_like else ""
+            ttk.Checkbutton(self.merge_key_frame, text=col + suffix, variable=var,
+                            bootstyle="round-toggle").pack(anchor=W)
+
+        self._log_merge("📅  พร้อมแล้ว — ตรวจคีย์ join ด้านบนแล้วกด 'รวมไฟล์'")
+
+    # ── Run ───────────────────────────────────────────────────────────────────
+
+    def run_merge_files(self):
+        if self._merge_base_df.empty or self._merge_extra_df.empty:
+            messagebox.showwarning("ยังไม่มีไฟล์", "กรุณาเลือกไฟล์โครงผลลัพธ์หลักและไฟล์เสริมก่อน")
+            return
+        if not self.output_dir:
+            messagebox.showwarning("ยังไม่ได้เลือกโฟลเดอร์ผลลัพธ์",
+                                   "กรุณาเลือกโฟลเดอร์ผลลัพธ์ในแท็บ Main ก่อน")
+            return
+        key_cols = [c for c, v in self.merge_key_vars.items() if v.get()]
+        if not key_cols:
+            messagebox.showwarning("ยังไม่ได้เลือกคีย์", "กรุณาเลือกคอลัมน์อย่างน้อย 1 คอลัมน์เป็นคีย์ join")
+            return
+
+        self.btn_merge_run.config(state=DISABLED)
+        Thread(target=self._merge_core, args=(key_cols,), daemon=True).start()
+
+    def _merge_core(self, key_cols: list):
+        self._busy = True
+        try:
+            df_base  = self._merge_base_df.copy()
+            df_extra = self._merge_extra_df.copy()
+            join_type = "inner" if self.merge_inner_only.get() else "left"
+
+            # ── เตือนถ้าคีย์ join ไม่ unique (กันแถวซ้ำที่ join แล้วจะ fan-out) ──
+            dup_base  = df_base.duplicated(subset=key_cols).sum()
+            dup_extra = df_extra.duplicated(subset=key_cols).sum()
+            if dup_base:
+                self._log_merge(f"⚠️  พบคีย์ซ้ำ {dup_base:,} แถวในไฟล์หลัก "
+                                f"— ผลลัพธ์อาจมีแถวมากกว่าที่คาด", "warn")
+            if dup_extra:
+                self._log_merge(f"⚠️  พบคีย์ซ้ำ {dup_extra:,} แถวในไฟล์เสริม "
+                                f"— ผลลัพธ์อาจมีแถวมากกว่าที่คาด", "warn")
+
+            extra_unique_cols = [c for c in df_extra.columns if c not in df_base.columns]
+            shared_non_key = [c for c in df_base.columns
+                              if c in df_extra.columns and c not in key_cols]
+
+            # ── คอลัมน์ร่วมที่ไม่ใช่คีย์ (เช่น Planting_date) — ถ้าเป็นคอลัมน์ "date"
+            #    เลือกฝั่งที่ parse เป็น datetime ได้ครบกว่า (กัน string "D/M/YY" ที่
+            #    parse แบบไม่ใส่ dayfirst=True แล้วผิด) ไม่งั้นใช้ของไฟล์หลักตามปกติ ──
+            extra_subset_cols = list(key_cols)
+            for col in shared_non_key:
+                if not (_looks_like_calendar_date(df_base, col) or _looks_like_calendar_date(df_extra, col)):
+                    continue   # ไม่ใช่ date-like (เช่น Julian date ที่เป็นตัวเลข) → เก็บของไฟล์หลักไว้เฉย ๆ
+                base_dt  = _coerce_datetime_dayfirst(df_base[col])
+                extra_dt = _coerce_datetime_dayfirst(df_extra[col])
+                base_ok  = int(base_dt.notna().sum())
+                extra_ok = int(extra_dt.notna().sum())
+                if extra_ok >= base_ok:
+                    df_base = df_base.drop(columns=[col])
+                    df_extra[col] = extra_dt
+                    extra_subset_cols.append(col)
+                    self._log_merge(f"🔧  ใช้ {col} จากไฟล์เสริม (parse เป็น datetime ได้ "
+                                    f"{extra_ok:,}/{len(df_extra):,} แถว) แทนของไฟล์หลัก", "warn")
+                else:
+                    df_base[col] = base_dt
+                    self._log_merge(f"🔧  ใช้ {col} จากไฟล์หลัก (parse เป็น datetime ได้ "
+                                    f"{base_ok:,}/{len(df_base):,} แถว)")
+
+            extra_subset = df_extra[extra_subset_cols + extra_unique_cols]
+            self._log_merge(f"🔗  กำลัง {join_type} join ด้วยคีย์: {', '.join(key_cols)}")
+            df_merged = df_base.merge(extra_subset, on=key_cols, how=join_type)
+
+            n_dup_out = df_merged.duplicated(subset=key_cols).sum()
+            if n_dup_out:
+                self._log_merge(f"⚠️  พบแถวซ้ำในผลลัพธ์ {n_dup_out:,} แถว (ตรวจคีย์ join อีกครั้ง)", "warn")
+            else:
+                self._log_merge("✅  ไม่มีแถวซ้ำในผลลัพธ์", "success")
+
+            n_dropped = len(df_base) - len(df_merged) if join_type == "inner" else 0
+            self._log_merge(f"✅  Join สำเร็จ: {len(df_merged):,} แถว  |  "
+                            f"{len(df_merged.columns)} คอลัมน์", "success")
+            if n_dropped > 0:
+                self._log_merge(f"📉  ตัดแถวที่ไม่มีคู่ในไฟล์เสริมออก {n_dropped:,} แถว", "warn")
+
+            ts = datetime.now().strftime("%Y%m%d_%H%M")
+            base_name = os.path.splitext(os.path.basename(self.merge_base_file))[0]
+            out_path = os.path.join(self.output_dir, f"{base_name}_merged_{ts}.xlsx")
+            df_merged.to_excel(out_path, index=False)
+            self._log_merge(f"💾  บันทึก: {os.path.basename(out_path)}", "success")
+            self.log(f"✅  รวมไฟล์สำเร็จ: {os.path.basename(out_path)}  "
+                     f"({len(df_merged):,} แถว)", "success")
+
+            self._ui_toast("✅ รวมไฟล์สำเร็จ",
+                           f"{len(df_merged):,} แถว → {os.path.basename(out_path)}")
+            self._ui_info(
+                "สำเร็จ",
+                f"รวมไฟล์สำเร็จ!\n\n"
+                f"ไฟล์: {os.path.basename(out_path)}\n"
+                f"แถว: {len(df_merged):,}\n"
+                f"คอลัมน์: {len(df_merged.columns)}\n\n"
+                f"นำไฟล์นี้ไปใช้ต่อได้เลย")
+
+        except Exception as e:
+            self._log_merge(f"❌  เกิดข้อผิดพลาด: {e}", "error")
+            self._log_merge(traceback.format_exc(), "error")
+            self._ui_error("เกิดข้อผิดพลาด", str(e))
+        finally:
+            self._busy = False
+            self.root.after(0, lambda: self.btn_merge_run.config(state=NORMAL))
 
     def _build_stats_tab(self, parent):
         ttk.Label(parent, text="Data Quality Report",
@@ -1916,7 +2242,7 @@ ANTECEDENT RAINFALL CALCULATOR  v{APP_VERSION}  — Template-Join Mode
 
             self._log_stats(self._build_quality_report(
                 quality_rows, df_stats, strict, skip_feb29))
-            self.root.after(0, lambda: self.nb.select(2))  # [FIX v2.6] Data Quality tab is now index 2
+            self.root.after(0, lambda: self.nb.select(3))  # Data Quality tab is now index 3 (after Main/ขยายปี/รวมไฟล์)
 
             save_config({**load_config(),
                          "output_dir": self.output_dir,
