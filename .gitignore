@@ -1,0 +1,11 @@
+# Build artifacts (huge, regenerate with exe_output/rainbefore.spec — never commit binaries)
+exe_output/build/
+exe_output/dist/
+exe_output/clean_venv/
+
+# Python
+__pycache__/
+*.pyc
+
+# Claude Code session-local files
+.claude/
